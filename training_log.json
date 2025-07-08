@@ -1,0 +1,36 @@
+{
+  "timestamp": "2025-07-09T03:15:53.210790",
+  "training_data_size": 20289,
+  "feature_count": 333,
+  "best_params": {
+    "estimator__C": 1,
+    "estimator__gamma": "scale",
+    "estimator__kernel": "linear"
+  },
+  "evaluation": {
+    "RED": {
+      "MAE": 5.133174512275812,
+      "MSE": 278.12311028018155,
+      "RMSE": 16.67702342386619,
+      "R2": 0.945670241771486
+    },
+    "GREEN": {
+      "MAE": 2.7407825603301874,
+      "MSE": 484.84584952741886,
+      "RMSE": 22.019215461215207,
+      "R2": 0.4535068582200177
+    },
+    "BLUE": {
+      "MAE": 4.002928970439532,
+      "MSE": 785.0732864471862,
+      "RMSE": 28.01915927445337,
+      "R2": 0.46813967169994697
+    }
+  },
+  "model_files": {
+    "model": "trained_svr_model.joblib",
+    "scaler_x": "scaler_x.joblib",
+    "scaler_y": "scaler_y.joblib",
+    "feature_cols": "feature_columns.joblib"
+  }
+}

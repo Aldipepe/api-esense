@@ -1,285 +1,590 @@
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import TimeSeriesSplit, GridSearchCV
+from sklearn.svm import SVR
+from sklearn.multioutput import MultiOutputRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.preprocessing import StandardScaler
+import joblib
+import os, time
+import requests
 from datetime import datetime
-import logging
-import aiohttp
-import os
+import traceback
+from typing import Dict, Any, List, Optional
 
-# Simple logging configuration
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
-
-app = FastAPI(title="E-Sense Monitoring API", version="1.0.0")
-
-# Configuration
-GOOGLE_SHEETS_API_KEY = os.getenv("GOOGLE_SHEETS_API_KEY", "AIzaSyAUm4LRM5eWCLtopXmdDAP8ewuouWtTsvY")
-SPREADSHEET_ID = "1bcU9IGJOetAxZVbttzRv-Fa3wE4VEGDyy3HlLPbQHWw"
-SHEET_NAME = "Sheet1"
-
-# CORS configuration
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+app = FastAPI(
+    title="ESense API Backend",
+    description="Backend API untuk prediksi RGB berdasarkan data sensor menggunakan model SVR",
+    version="1.0.0"
 )
 
-# Data models
+# Google Sheets Configuration - same as Flutter app
+GOOGLE_SHEETS_API_KEY = 'AIzaSyAUm4LRM5eWCLtopXmdDAP8ewuouWtTsvY'
+SPREADSHEET_ID = '1bcU9IGJOetAxZVbttzRv-Fa3wE4VEGDyy3HlLPbQHWw'
+SHEET_NAME = 'Sheet1'
+SHEETS_API_URL = f'https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/{SHEET_NAME}!A:L?key={GOOGLE_SHEETS_API_KEY}&majorDimension=ROWS'
+
+# Model and scaler file paths
+MODEL_PATH = 'trained_svr_model.joblib'
+SCALER_X_PATH = 'scaler_x.joblib'
+SCALER_Y_PATH = 'scaler_y.joblib'
+FEATURE_COLS_PATH = 'feature_columns.joblib'
+
+_cached_model = None
+_cached_scaler_X = None
+_cached_scaler_Y = None
+_cached_feature_cols = None
+
 class SensorData(BaseModel):
+    Temperature: float
+    Humidity: float
+    CH4: float
+    NH3: float
+    CO2: float
+    H2S: float
+    pH: float
+
+class RGBPrediction(BaseModel):
+    RED: int
+    GREEN: int
+    BLUE: int
+
+class SensorHistory(BaseModel):
     timestamp: str
-    temperature: float
-    humidity: float
-    ch4: float
-    nh3: float
-    co2: float
-    h2s: float
-    ph: float
-    red: int
-    green: int
-    blue: int
+    CH4: float
+    H2S: float
+    NH3: float
+    CO2: float
 
-class WebhookData(BaseModel):
-    range: str
-    values: list
+class EnhancedPredictionResponse(BaseModel):
+    success: bool
+    prediction: RGBPrediction
+    input_data: SensorData
+    sensor_history: List[SensorHistory]  # 10 nilai terakhir
+    timestamp: str
 
-# Store latest data
-latest_sensor_data: SensorData = None
+# Pydantic models for request/response
+class SensorData(BaseModel):
+    Temperature: float
+    Humidity: float
+    CH4: float
+    NH3: float
+    CO2: float
+    H2S: float
+    pH: float
 
-def parse_number(value):
-    """Parse number with comma or dot decimal separator"""
-    if isinstance(value, (int, float)):
-        return float(value)
-    return float(str(value).replace(',', '.'))
+class RGBPrediction(BaseModel):
+    RED: int
+    GREEN: int
+    BLUE: int
 
-def is_valid_row(row):
-    """Check if row contains valid sensor data"""
-    try:
-        if len(row) < 11:
-            return False
-        
-        # Check for "No data" strings
-        if any(str(cell) == "No data" for cell in row[1:8]):
-            return False
-        
-        # Try to parse key numeric values
-        temp = parse_number(row[1])
-        humidity = parse_number(row[2])
-        
-        # Basic validation
-        return temp > 0 and humidity > 0
-        
-    except (ValueError, IndexError):
-        return False
+class PredictionResponse(BaseModel):
+    success: bool
+    prediction: RGBPrediction
+    input_data: SensorData
+    timestamp: str
 
-async def fetch_latest_from_sheets():
-    """Fetch latest valid data from Google Sheets"""
-    global latest_sensor_data
+class TrainingResponse(BaseModel):
+    success: bool
+    message: str
+    best_params: Dict[str, Any]
+    evaluation: Dict[str, Dict[str, float]]
+    training_data_size: int
+    feature_count: int
+    timestamp: str
+
+class ModelStatus(BaseModel):
+    model_exists: bool
+    model_files: Dict[str, bool]
+
+class HealthResponse(BaseModel):
+    status: str
+    timestamp: str
+    google_sheets_config: Dict[str, str]
+
+def load_cached_model():
+    global _cached_model, _cached_scaler_X, _cached_scaler_Y, _cached_feature_cols
     
-    if not GOOGLE_SHEETS_API_KEY:
-        logger.warning("No Google Sheets API key provided")
-        return
+    if _cached_model is None:
+        _cached_model = joblib.load(MODEL_PATH)
+        _cached_scaler_X = joblib.load(SCALER_X_PATH)
+        _cached_scaler_Y = joblib.load(SCALER_Y_PATH)
+        _cached_feature_cols = joblib.load(FEATURE_COLS_PATH)
     
+    return _cached_model, _cached_scaler_X, _cached_scaler_Y, _cached_feature_cols
+
+def clear_model_cache():
+    """Clear the model cache (useful for model updates)"""
+    global _cached_model, _cached_scaler_X, _cached_scaler_Y, _cached_feature_cols
+    _cached_model = None
+    _cached_scaler_X = None
+    _cached_scaler_Y = None
+    _cached_feature_cols = None
+    print("Model cache cleared!")
+
+def create_feature_vector_optimized(data, feature_cols):
+    """Optimized feature engineering with vectorized operations"""
+    
+    # Base features - extract once
+    base_vals = np.array([
+        data['Temperature'], data['Humidity'], data['CH4'], 
+        data['NH3'], data['CO2'], data['H2S'], data['pH']
+    ])
+    
+    # Engineered features - vectorized calculations
+    temp, humidity, ch4, nh3, co2, h2s, ph = base_vals
+    
+    engineered_features = np.array([
+        temp * humidity,           # Temp_x_Humidity
+        co2 * ch4,                # CO2_x_CH4
+        nh3 * h2s,                # NH3_x_H2S
+        co2 / (ch4 + 1e-8),       # CO2_per_CH4
+        nh3 / (h2s + 1e-8),       # NH3_per_H2S
+        np.log(co2 + 1e-8),       # log_CO2
+        np.log(ch4 + 1e-8),       # log_CH4
+        np.log(h2s + 1e-8),       # log_H2S
+        np.log(nh3 + 1e-8),       # log_NH3
+        temp ** 2,                # Temperature2
+        humidity ** 2             # Humidity2
+    ])
+    
+    # Combine base + engineered features
+    current_features = np.concatenate([base_vals, engineered_features])
+    
+    # Create feature dictionary for mapping
+    feature_names = [
+        'Temperature', 'Humidity', 'CH4', 'NH3', 'CO2', 'H2S', 'pH',
+        'Temp_x_Humidity', 'CO2_x_CH4', 'NH3_x_H2S', 'CO2_per_CH4', 
+        'NH3_per_H2S', 'log_CO2', 'log_CH4', 'log_H2S', 'log_NH3',
+        'Temperature2', 'Humidity2'
+    ]
+    
+    input_data = dict(zip(feature_names, current_features))
+    
+    # Add RGB defaults for lag/rolling features
+    rgb_defaults = {'RED': 128, 'GREEN': 128, 'BLUE': 128}
+    input_data.update(rgb_defaults)
+    
+    # All base features for lag/rolling calculations
+    all_base_features = feature_names + ['RED', 'GREEN', 'BLUE']
+    
+    # Vectorized lag features (1-12)
+    for lag in range(1, 13):
+        for i, col in enumerate(all_base_features):
+            if col in rgb_defaults:
+                input_data[f'{col}_lag{lag}'] = 128
+            else:
+                input_data[f'{col}_lag{lag}'] = current_features[i]
+    
+    # Vectorized rolling features (3, 7)
+    for window in [3, 7]:
+        for i, col in enumerate(all_base_features):
+            if col in rgb_defaults:
+                input_data[f'{col}_roll{window}'] = 128
+            else:
+                input_data[f'{col}_roll{window}'] = current_features[i]
+    
+    # Vectorized diff features (all zeros for single prediction)
+    for col in all_base_features:
+        input_data[f'{col}_diff1'] = 0
+    
+    # Create feature vector in correct order
+    feature_vector = np.array([
+        input_data.get(col, 0) for col in feature_cols
+    ])
+    
+    return feature_vector.reshape(1, -1)
+
+def get_recent_sensor_data(limit: int = 10) -> List[SensorHistory]:
+    """Get recent sensor data from Google Sheets"""
     try:
-        # Get last 100 rows to search for valid data
-        range_name = f"{SHEET_NAME}!A:K"
-        url = f"https://sheets.googleapis.com/v4/spreadsheets/{SPREADSHEET_ID}/values/{range_name}"
+        df = fetch_data_from_sheets()
+        if df is None or len(df) == 0:
+            return []
         
-        params = {
-            'key': GOOGLE_SHEETS_API_KEY,
-            'majorDimension': 'ROWS'
+        # Ambil data terbaru (limit terakhir)
+        recent_data = df.tail(limit)
+        
+        sensor_history = []
+        for index, row in recent_data.iterrows():
+            # Jika ada kolom timestamp di sheets, gunakan itu
+            # Jika tidak, buat timestamp berdasarkan index
+            timestamp = row.get('timestamp', f"data_{index}")
+            
+            sensor_history.append(SensorHistory(
+                timestamp=str(timestamp),
+                CH4=float(row['CH4']),
+                H2S=float(row['H2S']),
+                NH3=float(row['NH3']),
+                CO2=float(row['CO2'])
+            ))
+        
+        return sensor_history
+        
+    except Exception as e:
+        print(f"Error getting sensor history: {e}")
+        return []
+
+def fetch_data_from_sheets():
+    """Fetch data from Google Sheets"""
+    try:
+        response = requests.get(SHEETS_API_URL)
+        response.raise_for_status()
+        data = response.json()
+        
+        if 'values' not in data:
+            return None
+            
+        values = data['values']
+        if len(values) < 2:  # Need at least header + 1 data row
+            return None
+            
+        # Create DataFrame
+        headers = values[0]
+        rows = values[1:]
+        
+        # Filter out empty rows
+        rows = [row for row in rows if len(row) >= len(headers) and any(cell.strip() for cell in row)]
+        
+        if not rows:
+            return None
+            
+        # Pad rows to match header length
+        for i, row in enumerate(rows):
+            while len(row) < len(headers):
+                row.append('')
+        
+        df = pd.DataFrame(rows, columns=headers)
+        
+        # Convert numeric columns
+        numeric_cols = ['Temperature', 'Humidity', 'CH4', 'NH3', 'CO2', 'H2S', 'pH', 'RED', 'GREEN', 'BLUE']
+        for col in numeric_cols:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+        
+        # Remove rows with any NaN values in numeric columns
+        df = df.dropna(subset=numeric_cols)
+        
+        return df
+        
+    except Exception as e:
+        print(f"Error fetching data from sheets: {e}")
+        return None
+
+def create_features(df):
+    """Create time series features from the dataframe"""
+    # Define columns
+    target_cols = ['RED', 'GREEN', 'BLUE']
+    base_feature_cols = ['Temperature', 'Humidity', 'CH4', 'CO2', 'H2S', 'NH3', 'pH']
+    
+    # Feature engineering - same as training script
+    df['Temp_x_Humidity'] = df['Temperature'] * df['Humidity']
+    df['CO2_x_CH4'] = df['CO2'] * df['CH4']
+    df['NH3_x_H2S'] = df['NH3'] * df['H2S']
+    df['CO2_per_CH4'] = df['CO2'] / (df['CH4'] + 1e-8)
+    df['NH3_per_H2S'] = df['NH3'] / (df['H2S'] + 1e-8)
+    df['log_CO2'] = np.log(df['CO2'] + 1e-8)
+    df['log_CH4'] = np.log(df['CH4'] + 1e-8)
+    df['log_H2S'] = np.log(df['H2S'] + 1e-8)
+    df['log_NH3'] = np.log(df['NH3'] + 1e-8)
+    df['Temperature2'] = df['Temperature'] ** 2
+    df['Humidity2'] = df['Humidity'] ** 2
+    
+    feature_cols = [
+        'Temperature', 'Humidity', 'CH4', 'CO2', 'H2S', 'NH3', 'pH',
+        'Temp_x_Humidity', 'CO2_x_CH4', 'NH3_x_H2S', 'CO2_per_CH4', 'NH3_per_H2S',
+        'log_CO2', 'log_CH4', 'log_H2S', 'log_NH3', 'Temperature2', 'Humidity2'
+    ]
+    
+    # Time series features
+    n_lag = 12
+    for lag in range(1, n_lag + 1):
+        for col in feature_cols + target_cols:
+            df[f'{col}_lag{lag}'] = df[col].shift(lag)
+    
+    for col in feature_cols + target_cols:
+        df[f'{col}_roll3'] = df[col].rolling(window=3).mean()
+        df[f'{col}_roll7'] = df[col].rolling(window=7).mean()
+        df[f'{col}_diff1'] = df[col].diff(1)
+    
+    df = df.dropna().reset_index(drop=True)
+    
+    # Create final feature column list
+    lag_feature_cols = []
+    for lag in range(1, n_lag + 1):
+        lag_feature_cols += [f'{col}_lag{lag}' for col in feature_cols + target_cols]
+    
+    roll_feature_cols = [f'{col}_roll3' for col in feature_cols + target_cols] + [f'{col}_roll7' for col in feature_cols + target_cols]
+    diff_feature_cols = [f'{col}_diff1' for col in feature_cols + target_cols]
+    
+    final_feature_cols = feature_cols + lag_feature_cols + roll_feature_cols + diff_feature_cols
+    
+    return df, final_feature_cols, target_cols
+
+@app.post("/train", response_model=TrainingResponse)
+async def train_model():
+    """Train the SVR model using data from Google Sheets"""
+    try:
+        print("Starting model training...")
+        
+        # Fetch data from Google Sheets
+        df = fetch_data_from_sheets()
+        if df is None or len(df) < 50:  # Need minimum data for training
+            raise HTTPException(
+                status_code=400,
+                detail="Insufficient data for training. Need at least 50 rows of valid data."
+            )
+        
+        print(f"Fetched {len(df)} rows of data from Google Sheets")
+        
+        # Create features
+        df_processed, final_feature_cols, target_cols = create_features(df)
+        
+        if len(df_processed) < 20:  # After processing, need minimum data
+            raise HTTPException(
+                status_code=400,
+                detail="Insufficient data after feature engineering. Need more historical data."
+            )
+        
+        print(f"After feature engineering: {len(df_processed)} rows")
+        
+        # Prepare data
+        X = df_processed[final_feature_cols]
+        Y = df_processed[target_cols]
+        
+        # Split data (time order)
+        test_size = 0.2
+        test_len = int(len(df_processed) * test_size)
+        X_train, X_test = X.iloc[:-test_len], X.iloc[-test_len:]
+        Y_train, Y_test = Y.iloc[:-test_len], Y.iloc[-test_len:]
+        
+        # Scaling
+        scaler_X = StandardScaler()
+        scaler_Y = StandardScaler()
+        X_train_scaled = scaler_X.fit_transform(X_train)
+        X_test_scaled = scaler_X.transform(X_test)
+        Y_train_scaled = scaler_Y.fit_transform(Y_train)
+        Y_test_scaled = scaler_Y.transform(Y_test)
+        
+        # Model training with GridSearch
+        print("Training SVR model...")
+        tscv = TimeSeriesSplit(n_splits=3)  # Reduced for faster training
+        param_grid_svr = {
+            'estimator__C': [0.1, 1, 10],
+            'estimator__gamma': ['scale', 'auto'],
+            'estimator__kernel': ['rbf', 'linear']
         }
         
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params) as response:
-                if response.status != 200:
-                    logger.error(f"Failed to fetch data: {response.status}")
-                    return
-                
-                data = await response.json()
-                values = data.get('values', [])
-                
-                if len(values) <= 1:  # Only header or no data
-                    logger.warning("No data found in spreadsheet")
-                    return
-                
-                # Search from the end for latest valid data
-                for i in range(len(values) - 1, 0, -1):
-                    row = values[i]
-                    
-                    if is_valid_row(row):
-                        try:
-                            latest_sensor_data = SensorData(
-                                timestamp=str(row[0]),
-                                temperature=parse_number(row[1]),
-                                humidity=parse_number(row[2]),
-                                ch4=parse_number(row[3]),
-                                nh3=parse_number(row[4]),
-                                co2=parse_number(row[5]),
-                                h2s=parse_number(row[6]),
-                                ph=parse_number(row[7]),
-                                red=int(parse_number(row[8])),
-                                green=int(parse_number(row[9])),
-                                blue=int(parse_number(row[10]))
-                            )
-                        except Exception as e:
-                            logger.error(f"Error creating SensorData from row: {row}")
-                            logger.error(f"Parsing error: {e}")
-                            continue
-                        logger.info(f"Latest data updated: {latest_sensor_data.temperature}°C at {latest_sensor_data.timestamp}")
-                        return
-                
-                logger.warning("No valid data found in spreadsheet")
-                    
-    except Exception as e:
-        logger.error(f"Error fetching data: {e}")
-
-@app.on_event("startup")
-async def startup_event():
-    """Initialize app and fetch initial data"""
-    logger.info("Starting E-Sense API...")
-    await fetch_latest_from_sheets()
-
-@app.get("/")
-async def root():
-    return {"message": "E-Sense API is running", "has_data": latest_sensor_data is not None}
-
-@app.get("/api/latest-data", response_model=SensorData)
-async def get_latest_data():
-    """Get the latest sensor data"""
-    try:
-        if latest_sensor_data is None:
-            logger.warning("No sensor data available - returning 404")
-            raise HTTPException(status_code=404, detail="No sensor data available")
+        base_svr = SVR()
+        multi_svr = MultiOutputRegressor(base_svr)
+        grid_search = GridSearchCV(
+            multi_svr,
+            param_grid_svr,
+            cv=tscv,
+            scoring='r2',
+            n_jobs=-1
+        )
+        grid_search.fit(X_train_scaled, Y_train_scaled)
+        best_model = grid_search.best_estimator_
         
-        # Log data untuk debugging
-        logger.info(f"Returning sensor data: temp={latest_sensor_data.temperature}")
-        return latest_sensor_data
+        # Evaluate model
+        Y_pred_scaled = best_model.predict(X_test_scaled)
+        Y_pred = scaler_Y.inverse_transform(Y_pred_scaled)
+        
+        # Calculate metrics
+        evaluation_results = {}
+        for i, col in enumerate(target_cols):
+            y_true = Y_test[col].values
+            y_pred = Y_pred[:, i]
+            
+            mae = mean_absolute_error(y_true, y_pred)
+            mse = mean_squared_error(y_true, y_pred)
+            rmse = np.sqrt(mse)
+            r2 = r2_score(y_true, y_pred)
+            
+            evaluation_results[col] = {
+                'MAE': float(mae),
+                'MSE': float(mse),
+                'RMSE': float(rmse),
+                'R2': float(r2)
+            }
+        
+        # Save model and scalers
+        joblib.dump(best_model, MODEL_PATH)
+        joblib.dump(scaler_X, SCALER_X_PATH)
+        joblib.dump(scaler_Y, SCALER_Y_PATH)
+        joblib.dump(final_feature_cols, FEATURE_COLS_PATH)
+        
+        print("Model training completed successfully!")
+        
+        return TrainingResponse(
+            success=True,
+            message="Model trained successfully",
+            best_params=grid_search.best_params_,
+            evaluation=evaluation_results,
+            training_data_size=len(df_processed),
+            feature_count=len(final_feature_cols),
+            timestamp=datetime.now().isoformat()
+        )
         
     except HTTPException:
-        # Re-raise HTTPException as is
         raise
     except Exception as e:
-        logger.error(f"Error in get_latest_data: {e}")
-        logger.error(f"Latest sensor data: {latest_sensor_data}")
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
-
-@app.post("/api/webhook/sheets")
-async def sheets_webhook(data: WebhookData):
-    """Process webhook from Google Apps Script"""
-    global latest_sensor_data
-    
-    logger.info("Webhook received from spreadsheet")
-    
-    try:
-        if not data.values:
-            raise HTTPException(status_code=400, detail="No data provided")
-        
-        # Find the latest valid row from webhook data
-        valid_row = None
-        
-        # Search from end to beginning for valid data
-        for i in range(len(data.values) - 1, -1, -1):
-            row = data.values[i]
-            
-            if is_valid_row(row):
-                valid_row = row
-                break
-        
-        if not valid_row:
-            logger.warning("No valid data in webhook")
-            raise HTTPException(status_code=400, detail="No valid data found")
-        
-        # Update latest data
-        try:
-            latest_sensor_data = SensorData(
-                timestamp=str(valid_row[0]),
-                temperature=parse_number(valid_row[1]),
-                humidity=parse_number(valid_row[2]),
-                ch4=parse_number(valid_row[3]),
-                nh3=parse_number(valid_row[4]),
-                co2=parse_number(valid_row[5]),
-                h2s=parse_number(valid_row[6]),
-                ph=parse_number(valid_row[7]),
-                red=int(parse_number(valid_row[8])),
-                green=int(parse_number(valid_row[9])),
-                blue=int(parse_number(valid_row[10]))
-            )
-        except Exception as e:
-            logger.error(f"Error creating SensorData from webhook row: {valid_row}")
-            logger.error(f"Parsing error: {e}")
-            raise HTTPException(status_code=400, detail=f"Invalid data format: {str(e)}")
-        
-        logger.info(f"Data updated via webhook: {latest_sensor_data.temperature}°C")
-        return {"status": "success", "message": "Data updated"}
-        
-    except Exception as e:
-        logger.error(f"Webhook error: {e}")
+        print(f"Error in training: {e}")
+        print(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/refresh")
-async def refresh_data():
-    """Manually refresh data from spreadsheet"""
-    await fetch_latest_from_sheets()
-    if latest_sensor_data:
-        return {"status": "success", "data": latest_sensor_data}
-    else:
-        raise HTTPException(status_code=404, detail="No data found")
-
-@app.get("/api/debug")
-async def debug_info():
-    """Debug endpoint untuk troubleshooting"""
+@app.post("/predict")
+async def predict_rgb(sensor_data: SensorData) -> EnhancedPredictionResponse:
+    """Predict RGB values and return recent sensor history with timing diagnosis"""
+    print("Predict started")
+    # Start timing
+    start_time = time.time()
+    timing_info = {}
+    print(f"start time: {start_time}")
+    
     try:
-        debug_data = {
-            "status": "debug",
+        # Check if model exists
+        if not all(os.path.exists(path) for path in [MODEL_PATH, SCALER_X_PATH, SCALER_Y_PATH, FEATURE_COLS_PATH]):
+            raise HTTPException(
+                status_code=400,
+                detail="Model not found. Please train the model first."
+            )
+        
+        # Load model and scalers (cached)
+        load_start = time.time()
+        print(f"load_start: {load_start}")
+        model, scaler_X, scaler_Y, feature_cols = load_cached_model()
+        timing_info['model_loading'] = time.time() - load_start
+        
+        # Convert Pydantic model to dict
+        data = sensor_data.dict()
+        
+        # Optimized feature engineering
+        feature_start = time.time()
+        print(f"feature_start: {feature_start}")
+        feature_vector = create_feature_vector_optimized(data, feature_cols)
+        timing_info['feature_engineering'] = time.time() - feature_start
+        
+        # Scale and predict
+        prediction_start = time.time()
+        print(f"prediction_start: {prediction_start}")
+        feature_df = pd.DataFrame(feature_vector, columns=feature_cols)
+        feature_vector_scaled = scaler_X.transform(feature_df)
+        prediction_scaled = model.predict(feature_vector_scaled)
+        prediction = scaler_Y.inverse_transform(prediction_scaled)
+        timing_info['prediction'] = time.time() - prediction_start
+        
+        # Extract RGB values and ensure they're in valid range
+        red = max(0, min(255, int(round(prediction[0][0]))))
+        green = max(0, min(255, int(round(prediction[0][1]))))
+        blue = max(0, min(255, int(round(prediction[0][2]))))
+        
+        # Get recent sensor history
+        db_start = time.time()
+        sensor_history = get_recent_sensor_data(limit=10)
+        timing_info['database_query'] = time.time() - db_start
+        
+        # Total timing
+        total_time = time.time() - start_time
+        timing_info['total'] = total_time
+        
+        # Print timing diagnosis
+        print(f"\n🕐 Timing Diagnosis:")
+        print(f"  Model loading: {timing_info['model_loading']:.4f}s")
+        print(f"  Feature engineering: {timing_info['feature_engineering']:.4f}s")
+        print(f"  Prediction: {timing_info['prediction']:.4f}s")
+        print(f"  Database query: {timing_info['database_query']:.4f}s")
+        print(f"  Total: {timing_info['total']:.4f}s")
+        
+        # Performance analysis
+        if timing_info['total'] > 1.0:
+            print("⚠️  Performance Warning: Response time > 1s")
+        elif timing_info['total'] > 0.5:
+            print("⚡ Performance OK: Response time > 0.5s")
+        else:
+            print("🚀 Performance Excellent: Response time < 0.5s")
+        
+        # Identify bottlenecks
+        bottleneck = max(timing_info.items(), key=lambda x: x[1] if x[0] != 'total' else 0)
+        if bottleneck[0] != 'total':
+            print(f"🔍 Bottleneck: {bottleneck[0]} ({bottleneck[1]:.4f}s)")
+        
+        return {
+            "success": True,
+            "prediction": {"RED": red, "GREEN": green, "BLUE": blue},
+            "input_data": sensor_data.dict(),
+            "sensor_history": sensor_history,
             "timestamp": datetime.now().isoformat(),
-            "has_data": latest_sensor_data is not None,
-            "data_type": type(latest_sensor_data).__name__ if latest_sensor_data else "None",
-            "last_data_time": latest_sensor_data.timestamp if latest_sensor_data else None,
+            "timing_info": timing_info  # Include timing in response (optional)
         }
         
-        if latest_sensor_data:
-            debug_data.update({
-                "temperature": latest_sensor_data.temperature,
-                "humidity": latest_sensor_data.humidity,
-                "temperature_type": type(latest_sensor_data.temperature).__name__,
-                "humidity_type": type(latest_sensor_data.humidity).__name__,
-                "raw_data": {
-                    "timestamp": latest_sensor_data.timestamp,
-                    "temperature": latest_sensor_data.temperature,
-                    "humidity": latest_sensor_data.humidity,
-                    "ch4": latest_sensor_data.ch4,
-                    "nh3": latest_sensor_data.nh3,
-                    "co2": latest_sensor_data.co2,
-                    "h2s": latest_sensor_data.h2s,
-                    "ph": latest_sensor_data.ph,
-                    "red": latest_sensor_data.red,
-                    "green": latest_sensor_data.green,
-                    "blue": latest_sensor_data.blue
-                }
-            })
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error in prediction: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/model/status", response_model=ModelStatus)
+async def model_status():
+    """Get model status and information"""
+    try:
+        model_exists = all(os.path.exists(path) for path in [MODEL_PATH, SCALER_X_PATH, SCALER_Y_PATH, FEATURE_COLS_PATH])
         
-        return debug_data
+        status = ModelStatus(
+            model_exists=model_exists,
+            model_files={
+                'model': os.path.exists(MODEL_PATH),
+                'scaler_x': os.path.exists(SCALER_X_PATH),
+                'scaler_y': os.path.exists(SCALER_Y_PATH),
+                'feature_cols': os.path.exists(FEATURE_COLS_PATH)
+            }
+        )
+        
+        return status
         
     except Exception as e:
-        return {
-            "status": "error", 
-            "error": str(e),
-            "has_data": latest_sensor_data is not None,
-            "data_raw": str(latest_sensor_data) if latest_sensor_data else None
-        }
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/health")
+@app.get("/health", response_model=HealthResponse)
 async def health_check():
+    """Health check endpoint"""
+    return HealthResponse(
+        status="healthy",
+        timestamp=datetime.now().isoformat(),
+        google_sheets_config={
+            "spreadsheet_id": SPREADSHEET_ID,
+            "sheet_name": SHEET_NAME
+        }
+    )
+
+def clear_model_cache():
+    """Clear the model cache (useful for model updates)"""
+    global _cached_model, _cached_scaler_X, _cached_scaler_Y, _cached_feature_cols
+    _cached_model = None
+    _cached_scaler_X = None
+    _cached_scaler_Y = None
+    _cached_feature_cols = None
+    print("Model cache cleared!")
+
+@app.post("/clear-cache")
+async def clear_cache():
+    """Clear model cache"""
+    clear_model_cache()
+    return {"message": "Cache cleared successfully"}
+
+@app.get("/performance-stats")
+async def get_performance_stats():
+    """Get model performance statistics"""
     return {
-        "status": "healthy",
-        "timestamp": datetime.now().isoformat(),
-        "has_data": latest_sensor_data is not None,
-        "last_data_time": latest_sensor_data.timestamp if latest_sensor_data else None
+        "model_cached": _cached_model is not None,
+        "cache_status": "loaded" if _cached_model is not None else "empty",
+        "feature_count": len(_cached_feature_cols) if _cached_feature_cols is not None else 0
     }
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     import uvicorn
-    # Host 0.0.0.0 allows access from other devices on same network
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+    uvicorn.run(app, host='0.0.0.0', port=5000)
