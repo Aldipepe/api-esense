@@ -1,7 +1,8 @@
 import requests
 import json
 
-BASE_URL = 'http://localhost:5000'
+# BASE_URL = 'https://api-esense-production.up.railway.app'
+BASE_URL = 'http://localhost:8000'
 
 def test_health_check():
     """Test the health check endpoint"""
@@ -55,7 +56,7 @@ def test_predict_rgb():
     print(f"Input data: {json.dumps(sample_data, indent=2)}")
     
     try:
-        response = requests.post(f'{BASE_URL}/predict', json=sample_data)
+        response = requests.post(f'{BASE_URL}/predict/2', json=sample_data)
         print(f"Status Code: {response.status_code}")
         
         if response.status_code == 200:
@@ -169,15 +170,15 @@ def test_multiple_predictions():
 
 if __name__ == '__main__':
     print("🚀 FastAPI Test Script")
-    print("Make sure the FastAPI server is running on http://localhost:5000")
+    print(f"Make sure the FastAPI server is running on {BASE_URL}")
     print("=" * 60)
     
-    test_predict_rgb()
 
     # Test basic endpoints
     # test_health_check()
     # test_model_status()
     
+    test_predict_rgb()
     # Ask user if they want to train the model
     # train_choice = input("Do you want to train the model? This requires data in Google Sheets (y/n): ").lower()
     # if train_choice == 'y':

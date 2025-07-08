@@ -54,6 +54,11 @@ class SensorData(BaseModel):
     CO2: float
     H2S: float
     pH: float
+    id_tools: Optional[str] = None
+
+class PredictRequest(BaseModel):
+    sensor_data: SensorData
+    id_tools: Optional[str] = None 
 
 class RGBPrediction(BaseModel):
     RED: int
@@ -73,21 +78,6 @@ class EnhancedPredictionResponse(BaseModel):
     input_data: SensorData
     sensor_history: List[SensorHistory]  # 10 nilai terakhir
     timestamp: str
-
-# Pydantic models for request/response
-class SensorData(BaseModel):
-    Temperature: float
-    Humidity: float
-    CH4: float
-    NH3: float
-    CO2: float
-    H2S: float
-    pH: float
-
-class RGBPrediction(BaseModel):
-    RED: int
-    GREEN: int
-    BLUE: int
 
 class PredictionResponse(BaseModel):
     success: bool
@@ -206,10 +196,10 @@ def create_feature_vector_optimized(data, feature_cols):
     
     return feature_vector.reshape(1, -1)
 
-def get_recent_sensor_data(limit: int = 10) -> List[SensorHistory]:
-    """Get recent sensor data from Google Sheets"""
+def get_recent_sensor_data(limit: int = 10, id_tools: str = None) -> List[SensorHistory]:
+    """Get recent sensor data from Google Sheets with optional id_tools filter"""
     try:
-        df = fetch_data_from_sheets()
+        df = fetch_data_from_sheets(id_tools=id_tools)
         if df is None or len(df) == 0:
             return []
         
@@ -220,7 +210,7 @@ def get_recent_sensor_data(limit: int = 10) -> List[SensorHistory]:
         for index, row in recent_data.iterrows():
             # Jika ada kolom timestamp di sheets, gunakan itu
             # Jika tidak, buat timestamp berdasarkan index
-            timestamp = row.get('timestamp', f"data_{index}")
+            timestamp = row.get('timestamp', row.get('Date', f"data_{index}"))
             
             sensor_history.append(SensorHistory(
                 timestamp=str(timestamp),
@@ -236,8 +226,8 @@ def get_recent_sensor_data(limit: int = 10) -> List[SensorHistory]:
         print(f"Error getting sensor history: {e}")
         return []
 
-def fetch_data_from_sheets():
-    """Fetch data from Google Sheets"""
+def fetch_data_from_sheets(id_tools: str = None):
+    """Fetch data from Google Sheets with optional id_tools filter"""
     try:
         response = requests.get(SHEETS_API_URL)
         response.raise_for_status()
@@ -266,6 +256,13 @@ def fetch_data_from_sheets():
                 row.append('')
         
         df = pd.DataFrame(rows, columns=headers)
+        
+        # Filter by id_tools if provided
+        if id_tools is not None and 'ID Tools' in df.columns:
+            df = df[df['ID Tools'] == id_tools]
+            if len(df) == 0:
+                print(f"No data found for id_tools: {id_tools}")
+                return None
         
         # Convert numeric columns
         numeric_cols = ['Temperature', 'Humidity', 'CH4', 'NH3', 'CO2', 'H2S', 'pH', 'RED', 'GREEN', 'BLUE']
@@ -446,13 +443,16 @@ async def train_model():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/predict")
-async def predict_rgb(sensor_data: SensorData) -> EnhancedPredictionResponse:
+async def predict_rgb(request: PredictRequest) -> EnhancedPredictionResponse:
     """Predict RGB values and return recent sensor history with timing diagnosis"""
     print("Predict started")
     # Start timing
     start_time = time.time()
     timing_info = {}
     print(f"start time: {start_time}")
+    
+    sensor_data = request.sensor_data
+    id_tools = request.id_tools or sensor_data.id_tools  # Ambil dari request atau sensor_data
     
     try:
         # Check if model exists
@@ -491,9 +491,9 @@ async def predict_rgb(sensor_data: SensorData) -> EnhancedPredictionResponse:
         green = max(0, min(255, int(round(prediction[0][1]))))
         blue = max(0, min(255, int(round(prediction[0][2]))))
         
-        # Get recent sensor history
+        # Get recent sensor history with id_tools filter
         db_start = time.time()
-        sensor_history = get_recent_sensor_data(limit=10)
+        sensor_history = get_recent_sensor_data(limit=10, id_tools=id_tools)
         timing_info['database_query'] = time.time() - db_start
         
         # Total timing
@@ -535,6 +535,29 @@ async def predict_rgb(sensor_data: SensorData) -> EnhancedPredictionResponse:
     except Exception as e:
         print(f"Error in prediction: {e}")
         print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/predict/{id_tools}")
+async def predict_rgb_by_id(id_tools: str, sensor_data: SensorData) -> EnhancedPredictionResponse:
+    """Predict RGB values for specific id_tools"""
+    request = PredictRequest(sensor_data=sensor_data, id_tools=id_tools)
+    return await predict_rgb(request)
+
+@app.get("/tools")
+async def get_available_tools():
+    """Get list of available ID Tools"""
+    try:
+        df = fetch_data_from_sheets()
+        if df is None or 'ID Tools' not in df.columns:
+            return {"success": False, "message": "No ID Tools data found"}
+        
+        unique_tools = df['ID Tools'].unique().tolist()
+        return {
+            "success": True,
+            "tools": unique_tools,
+            "count": len(unique_tools)
+        }
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/model/status", response_model=ModelStatus)
