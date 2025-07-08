@@ -1,7 +1,7 @@
 import requests
 import json
 
-BASE_URL = 'http://localhost:8000'
+BASE_URL = 'http://localhost:5000'
 
 def test_health_check():
     """Test the health check endpoint"""
@@ -169,7 +169,7 @@ def test_multiple_predictions():
 
 if __name__ == '__main__':
     print("🚀 FastAPI Test Script")
-    print("Make sure the FastAPI server is running on http://localhost:8000")
+    print("Make sure the FastAPI server is running on http://localhost:5000")
     print("=" * 60)
     
     test_predict_rgb()
