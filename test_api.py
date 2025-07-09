@@ -2,7 +2,7 @@ import requests
 import json
 
 # BASE_URL = 'https://api-esense-production.up.railway.app'
-BASE_URL = 'http://localhost:8000'
+BASE_URL = 'https://api-esense-production.up.railway.app'
 
 def test_health_check():
     """Test the health check endpoint"""
@@ -44,21 +44,22 @@ def test_predict_rgb():
     
     # Sample sensor data - sesuaikan dengan range yang masuk akal
     sample_data = {
-        "Temperature": 32.2,
-        "Humidity": 81.3,
-        "CH4": 6.79,
-        "NH3": 150.76,
-        "CO2": 0.27,
-        "H2S": 0.06,
-        "pH": 7.92,
-        "n_steps": 120,
+        "Temperature": 32.9,
+        "Humidity": 100.0,
+        "CH4": 34.97,
+        "NH3": 690.57,
+        "CO2": 3.94,
+        "H2S": 0.73,
+        "pH": 11.24,
+        "n_steps": 30,
     }
     
     print(f"Input data: {json.dumps(sample_data, indent=2)}")
     
     try:
-        response = requests.post(f'{BASE_URL}/predict/2', json=sample_data)
+        response = requests.post(f'{BASE_URL}/predict/1', json=sample_data)
         print(f"Status Code: {response.status_code}")
+        print(f"Response Body: {response.text}")
         
         if response.status_code == 200:
             result = response.json()

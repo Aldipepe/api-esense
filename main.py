@@ -138,6 +138,14 @@ class HealthResponse(BaseModel):
     timestamp: str
     google_sheets_config: Dict[str, str]
 
+class SensorHistoryResponse(BaseModel):
+    success: bool
+    sensor_history: List[SensorHistory]
+    id_tools: Optional[str] = None
+    limit: int
+    timestamp: str
+    message: str
+
 def load_cached_model():
     global _cached_model, _cached_scaler_X, _cached_scaler_Y, _cached_feature_cols
     
@@ -790,6 +798,57 @@ async def predict_rgb_by_id(id_tools: str, request_body: dict) -> FinalStepPredi
     
     # Both endpoints now return the same format
     return await predict_rgb(request)
+
+@app.get("/sensor-history")
+async def get_sensor_history(
+    limit: int = 12, 
+    id_tools: Optional[str] = None
+) -> SensorHistoryResponse:
+    """Get recent sensor history data"""
+    start_time = time.time()
+    
+    try:
+        # Get historical data
+        sensor_history = get_recent_sensor_data(limit=limit, id_tools=id_tools)
+        
+        return SensorHistoryResponse(
+            success=True,
+            sensor_history=sensor_history,
+            id_tools=id_tools,
+            limit=limit,
+            timestamp=datetime.now().isoformat(),
+            message=f"Retrieved {len(sensor_history)} sensor history records"
+        )
+        
+    except Exception as e:
+        print(f"Error getting sensor history: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/sensor-history/{id_tools}")
+async def get_sensor_history_by_id(
+    id_tools: str,
+    limit: int = 10
+) -> SensorHistoryResponse:
+    """Get recent sensor history data for specific id_tools"""
+    
+    try:
+        # Get historical data for specific id_tools
+        sensor_history = get_recent_sensor_data(limit=limit, id_tools=id_tools)
+        
+        return SensorHistoryResponse(
+            success=True,
+            sensor_history=sensor_history,
+            id_tools=id_tools,
+            limit=limit,
+            timestamp=datetime.now().isoformat(),
+            message=f"Retrieved {len(sensor_history)} sensor history records for {id_tools}"
+        )
+        
+    except Exception as e:
+        print(f"Error getting sensor history for {id_tools}: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/tools")
 async def get_available_tools():
