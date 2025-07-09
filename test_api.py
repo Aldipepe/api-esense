@@ -50,7 +50,8 @@ def test_predict_rgb():
         "NH3": 150.76,
         "CO2": 0.27,
         "H2S": 0.06,
-        "pH": 7.92
+        "pH": 7.92,
+        "n_steps": 120,
     }
     
     print(f"Input data: {json.dumps(sample_data, indent=2)}")
@@ -177,7 +178,7 @@ if __name__ == '__main__':
     # Test basic endpoints
     # test_health_check()
     # test_model_status()
-    
+    # test_train_model()
     test_predict_rgb()
     # Ask user if they want to train the model
     # train_choice = input("Do you want to train the model? This requires data in Google Sheets (y/n): ").lower()

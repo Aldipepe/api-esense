@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, validator
 import pandas as pd
 import numpy as np
 from sklearn.model_selection import TimeSeriesSplit, GridSearchCV
@@ -54,11 +54,19 @@ class SensorData(BaseModel):
     CO2: float
     H2S: float
     pH: float
-    id_tools: Optional[str] = None
 
 class PredictRequest(BaseModel):
     sensor_data: SensorData
-    id_tools: Optional[str] = None 
+    id_tools: Optional[str] = None
+    n_steps: Optional[int] = 1  # Default 1 step
+    
+    @validator('n_steps')
+    def validate_n_steps(cls, v):
+        if v < 1:
+            raise ValueError('n_steps must be at least 1')
+        if v > 120:
+            raise ValueError('n_steps cannot exceed 120')
+        return v
 
 class RGBPrediction(BaseModel):
     RED: int
@@ -72,11 +80,38 @@ class SensorHistory(BaseModel):
     NH3: float
     CO2: float
 
+class RGBPredictionStep(BaseModel):
+    step: int
+    RED: int
+    GREEN: int
+    BLUE: int
+    confidence: Optional[float] = None
+
+class MultiStepPredictionResponse(BaseModel):
+    success: bool
+    predictions: List[RGBPredictionStep]
+    input_data: SensorData
+    sensor_history: List[SensorHistory]
+    n_steps: int
+    timestamp: str
+    timing_info: Optional[Dict[str, float]] = None
+
+# Add simplified response for final step only
+class FinalStepPredictionResponse(BaseModel):
+    success: bool
+    prediction: RGBPrediction  # Only final RGB result
+    input_data: SensorData
+    sensor_history: List[SensorHistory]
+    n_steps: int
+    final_step_confidence: Optional[float] = None
+    timestamp: str
+    timing_info: Optional[Dict[str, float]] = None
+
 class EnhancedPredictionResponse(BaseModel):
     success: bool
     prediction: RGBPrediction
     input_data: SensorData
-    sensor_history: List[SensorHistory]  # 10 nilai terakhir
+    sensor_history: List[SensorHistory]
     timestamp: str
 
 class PredictionResponse(BaseModel):
@@ -122,6 +157,211 @@ def clear_model_cache():
     _cached_scaler_Y = None
     _cached_feature_cols = None
     print("Model cache cleared!")
+
+def create_multistep_feature_vector(data, feature_cols, historical_data=None):
+    """
+    Create feature vector for multi-step prediction
+    Uses historical data if available, otherwise uses current data as baseline
+    """
+    # Base features
+    base_vals = np.array([
+        data['Temperature'], data['Humidity'], data['CH4'], 
+        data['NH3'], data['CO2'], data['H2S'], data['pH']
+    ])
+    
+    # Engineered features
+    temp, humidity, ch4, nh3, co2, h2s, ph = base_vals
+    
+    engineered_features = np.array([
+        temp * humidity,           # Temp_x_Humidity
+        co2 * ch4,                # CO2_x_CH4
+        nh3 * h2s,                # NH3_x_H2S
+        co2 / (ch4 + 1e-8),       # CO2_per_CH4
+        nh3 / (h2s + 1e-8),       # NH3_per_H2S
+        np.log(co2 + 1e-8),       # log_CO2
+        np.log(ch4 + 1e-8),       # log_CH4
+        np.log(h2s + 1e-8),       # log_H2S
+        np.log(nh3 + 1e-8),       # log_NH3
+        temp ** 2,                # Temperature2
+        humidity ** 2             # Humidity2
+    ])
+    
+    # Combine features
+    current_features = np.concatenate([base_vals, engineered_features])
+    
+    # Feature names
+    feature_names = [
+        'Temperature', 'Humidity', 'CH4', 'NH3', 'CO2', 'H2S', 'pH',
+        'Temp_x_Humidity', 'CO2_x_CH4', 'NH3_x_H2S', 'CO2_per_CH4', 
+        'NH3_per_H2S', 'log_CO2', 'log_CH4', 'log_H2S', 'log_NH3',
+        'Temperature2', 'Humidity2'
+    ]
+    
+    input_data = dict(zip(feature_names, current_features))
+    
+    # Use historical data if available, otherwise use defaults
+    if historical_data is not None and len(historical_data) > 0:
+        # Use last known RGB values
+        last_rgb = historical_data[-1]
+        input_data.update({
+            'RED': last_rgb.get('RED', 128),
+            'GREEN': last_rgb.get('GREEN', 128),
+            'BLUE': last_rgb.get('BLUE', 128)
+        })
+        
+        # Create lag features from historical data
+        all_base_features = feature_names + ['RED', 'GREEN', 'BLUE']
+        
+        # Lag features (1-12)
+        for lag in range(1, 13):
+            for col in all_base_features:
+                if lag <= len(historical_data):
+                    hist_idx = -(lag)  # Get data from lag steps back
+                    if hist_idx < -len(historical_data):
+                        # Use current values if not enough history
+                        if col in ['RED', 'GREEN', 'BLUE']:
+                            input_data[f'{col}_lag{lag}'] = 128
+                        else:
+                            input_data[f'{col}_lag{lag}'] = input_data[col]
+                    else:
+                        hist_data = historical_data[hist_idx]
+                        input_data[f'{col}_lag{lag}'] = hist_data.get(col, input_data.get(col, 128))
+                else:
+                    # Use current values if not enough history
+                    if col in ['RED', 'GREEN', 'BLUE']:
+                        input_data[f'{col}_lag{lag}'] = 128
+                    else:
+                        input_data[f'{col}_lag{lag}'] = input_data[col]
+        
+        # Rolling features (use available history)
+        for window in [3, 7]:
+            for col in all_base_features:
+                # Calculate rolling mean from available history
+                if len(historical_data) >= window:
+                    values = [historical_data[i].get(col, input_data.get(col, 128)) 
+                             for i in range(-window, 0)]
+                    input_data[f'{col}_roll{window}'] = np.mean(values)
+                else:
+                    # Use current value if not enough history
+                    input_data[f'{col}_roll{window}'] = input_data.get(col, 128)
+        
+        # Diff features (use last available data)
+        for col in all_base_features:
+            if len(historical_data) >= 1:
+                last_val = historical_data[-1].get(col, input_data.get(col, 128))
+                input_data[f'{col}_diff1'] = input_data.get(col, 128) - last_val
+            else:
+                input_data[f'{col}_diff1'] = 0
+    else:
+        # Use defaults if no historical data
+        rgb_defaults = {'RED': 128, 'GREEN': 128, 'BLUE': 128}
+        input_data.update(rgb_defaults)
+        
+        all_base_features = feature_names + ['RED', 'GREEN', 'BLUE']
+        
+        # Default lag features
+        for lag in range(1, 13):
+            for col in all_base_features:
+                if col in rgb_defaults:
+                    input_data[f'{col}_lag{lag}'] = 128
+                else:
+                    input_data[f'{col}_lag{lag}'] = input_data[col]
+        
+        # Default rolling features
+        for window in [3, 7]:
+            for col in all_base_features:
+                if col in rgb_defaults:
+                    input_data[f'{col}_roll{window}'] = 128
+                else:
+                    input_data[f'{col}_roll{window}'] = input_data[col]
+        
+        # Default diff features (all zeros)
+        for col in all_base_features:
+            input_data[f'{col}_diff1'] = 0
+    
+    # Create feature vector in correct order
+    feature_vector = np.array([
+        input_data.get(col, 0) for col in feature_cols
+    ])
+    
+    return feature_vector.reshape(1, -1), input_data
+
+def predict_multistep(model, scaler_X, scaler_Y, feature_cols, initial_data, n_steps=1, historical_data=None):
+    """
+    Predict multiple steps ahead using autoregressive approach
+    """
+    predictions = []
+    current_data = initial_data.copy()
+    
+    # Initialize prediction history
+    prediction_history = []
+    if historical_data:
+        prediction_history = historical_data.copy()
+    
+    for step in range(n_steps):
+        # Create feature vector for current step
+        feature_vector, feature_dict = create_multistep_feature_vector(
+            current_data, feature_cols, prediction_history
+        )
+        
+        # Scale features
+        feature_vector_scaled = scaler_X.transform(feature_vector)
+        
+        # Make prediction
+        prediction_scaled = model.predict(feature_vector_scaled)
+        prediction = scaler_Y.inverse_transform(prediction_scaled)
+        
+        # Extract RGB values and ensure valid range
+        red = max(0, min(255, int(round(prediction[0][0]))))
+        green = max(0, min(255, int(round(prediction[0][1]))))
+        blue = max(0, min(255, int(round(prediction[0][2]))))
+        
+        # Calculate confidence (based on distance from center)
+        center_distance = np.sqrt((red - 128)**2 + (green - 128)**2 + (blue - 128)**2)
+        max_distance = np.sqrt(3 * 128**2)  # Maximum possible distance
+        confidence = max(0, 1 - (center_distance / max_distance))
+        
+        # Store prediction
+        predictions.append(RGBPredictionStep(
+            step=step + 1,
+            RED=red,
+            GREEN=green,
+            BLUE=blue,
+            confidence=round(confidence, 3)
+        ))
+        
+        # Update prediction history with current prediction
+        current_prediction = {
+            'Temperature': current_data['Temperature'],
+            'Humidity': current_data['Humidity'],
+            'CH4': current_data['CH4'],
+            'NH3': current_data['NH3'],
+            'CO2': current_data['CO2'],
+            'H2S': current_data['H2S'],
+            'pH': current_data['pH'],
+            'RED': red,
+            'GREEN': green,
+            'BLUE': blue
+        }
+        
+        prediction_history.append(current_prediction)
+        
+        # Keep only last 12 predictions for lag features
+        if len(prediction_history) > 12:
+            prediction_history = prediction_history[-12:]
+        
+        # Optional: Add some noise/variation for next prediction
+        # This can help make predictions more realistic
+        if step < n_steps - 1:
+            # Small random variation in sensor readings (optional)
+            variation_factor = 0.01  # 1% variation
+            for key in ['Temperature', 'Humidity', 'CH4', 'NH3', 'CO2', 'H2S', 'pH']:
+                if key in current_data:
+                    base_val = current_data[key]
+                    variation = np.random.normal(0, base_val * variation_factor)
+                    current_data[key] = max(0, base_val + variation)
+    
+    return predictions
 
 def create_feature_vector_optimized(data, feature_cols):
     """Optimized feature engineering with vectorized operations"""
@@ -443,16 +683,14 @@ async def train_model():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/predict")
-async def predict_rgb(request: PredictRequest) -> EnhancedPredictionResponse:
-    """Predict RGB values and return recent sensor history with timing diagnosis"""
-    print("Predict started")
-    # Start timing
+async def predict_rgb(request: PredictRequest) -> FinalStepPredictionResponse:
+    """Predict RGB values for single or multiple steps - returns only final result"""
     start_time = time.time()
     timing_info = {}
-    print(f"start time: {start_time}")
-    
+    print(request)
     sensor_data = request.sensor_data
-    id_tools = request.id_tools or sensor_data.id_tools  # Ambil dari request atau sensor_data
+    id_tools = request.id_tools or sensor_data.id_tools
+    n_steps = request.n_steps or 1
     
     try:
         # Check if model exists
@@ -462,85 +700,95 @@ async def predict_rgb(request: PredictRequest) -> EnhancedPredictionResponse:
                 detail="Model not found. Please train the model first."
             )
         
-        # Load model and scalers (cached)
+        # Load model and scalers
         load_start = time.time()
-        print(f"load_start: {load_start}")
         model, scaler_X, scaler_Y, feature_cols = load_cached_model()
         timing_info['model_loading'] = time.time() - load_start
         
-        # Convert Pydantic model to dict
+        # Get historical data for better predictions
+        history_start = time.time()
+        sensor_history = get_recent_sensor_data(limit=12, id_tools=id_tools)  # Get more history for lag features
+        timing_info['history_loading'] = time.time() - history_start
+        
+        # Convert sensor history to format needed for prediction
+        historical_data = []
+        for hist in sensor_history:
+            historical_data.append({
+                'Temperature': sensor_data.Temperature,  # Use current sensor values
+                'Humidity': sensor_data.Humidity,
+                'CH4': hist.CH4,
+                'NH3': hist.NH3,
+                'CO2': hist.CO2,
+                'H2S': hist.H2S,
+                'pH': sensor_data.pH,
+                'RED': 128,  # Default values, will be updated by predictions
+                'GREEN': 128,
+                'BLUE': 128
+            })
+        
+        # Convert sensor data to dict
         data = sensor_data.dict()
         
-        # Optimized feature engineering
-        feature_start = time.time()
-        print(f"feature_start: {feature_start}")
-        feature_vector = create_feature_vector_optimized(data, feature_cols)
-        timing_info['feature_engineering'] = time.time() - feature_start
-        
-        # Scale and predict
+        # Multi-step prediction
         prediction_start = time.time()
-        print(f"prediction_start: {prediction_start}")
-        feature_df = pd.DataFrame(feature_vector, columns=feature_cols)
-        feature_vector_scaled = scaler_X.transform(feature_df)
-        prediction_scaled = model.predict(feature_vector_scaled)
-        prediction = scaler_Y.inverse_transform(prediction_scaled)
+        predictions = predict_multistep(
+            model, scaler_X, scaler_Y, feature_cols, 
+            data, n_steps, historical_data
+        )
         timing_info['prediction'] = time.time() - prediction_start
         
-        # Extract RGB values and ensure they're in valid range
-        red = max(0, min(255, int(round(prediction[0][0]))))
-        green = max(0, min(255, int(round(prediction[0][1]))))
-        blue = max(0, min(255, int(round(prediction[0][2]))))
-        
-        # Get recent sensor history with id_tools filter
-        db_start = time.time()
-        sensor_history = get_recent_sensor_data(limit=10, id_tools=id_tools)
-        timing_info['database_query'] = time.time() - db_start
+        # Get final prediction (last step)
+        final_prediction = predictions[-1]
         
         # Total timing
         total_time = time.time() - start_time
         timing_info['total'] = total_time
         
-        # Print timing diagnosis
-        print(f"\n🕐 Timing Diagnosis:")
+        # Print timing info
+        print(f"\n🕐 Multi-Step Prediction Timing (n_steps={n_steps}):")
         print(f"  Model loading: {timing_info['model_loading']:.4f}s")
-        print(f"  Feature engineering: {timing_info['feature_engineering']:.4f}s")
+        print(f"  History loading: {timing_info['history_loading']:.4f}s")
         print(f"  Prediction: {timing_info['prediction']:.4f}s")
-        print(f"  Database query: {timing_info['database_query']:.4f}s")
         print(f"  Total: {timing_info['total']:.4f}s")
+        print(f"  Avg per step: {timing_info['prediction']/n_steps:.4f}s")
         
-        # Performance analysis
-        if timing_info['total'] > 1.0:
-            print("⚠️  Performance Warning: Response time > 1s")
-        elif timing_info['total'] > 0.5:
-            print("⚡ Performance OK: Response time > 0.5s")
-        else:
-            print("🚀 Performance Excellent: Response time < 0.5s")
-        
-        # Identify bottlenecks
-        bottleneck = max(timing_info.items(), key=lambda x: x[1] if x[0] != 'total' else 0)
-        if bottleneck[0] != 'total':
-            print(f"🔍 Bottleneck: {bottleneck[0]} ({bottleneck[1]:.4f}s)")
-        
-        return {
-            "success": True,
-            "prediction": {"RED": red, "GREEN": green, "BLUE": blue},
-            "input_data": sensor_data.dict(),
-            "sensor_history": sensor_history,
-            "timestamp": datetime.now().isoformat(),
-            "timing_info": timing_info  # Include timing in response (optional)
-        }
+        return FinalStepPredictionResponse(
+            success=True,
+            prediction=RGBPrediction(
+                RED=final_prediction.RED,
+                GREEN=final_prediction.GREEN,
+                BLUE=final_prediction.BLUE
+            ),
+            input_data=sensor_data,
+            sensor_history=sensor_history,
+            n_steps=n_steps,
+            final_step_confidence=final_prediction.confidence,
+            timestamp=datetime.now().isoformat(),
+            timing_info=timing_info
+        )
         
     except HTTPException:
         raise
     except Exception as e:
-        print(f"Error in prediction: {e}")
+        print(f"Error in multi-step prediction: {e}")
         print(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
+# Update the ID-based endpoint to use same response type
 @app.post("/predict/{id_tools}")
-async def predict_rgb_by_id(id_tools: str, sensor_data: SensorData) -> EnhancedPredictionResponse:
-    """Predict RGB values for specific id_tools"""
-    request = PredictRequest(sensor_data=sensor_data, id_tools=id_tools)
+async def predict_rgb_by_id(id_tools: str, request_body: dict) -> FinalStepPredictionResponse:
+    """Predict RGB values for specific id_tools - returns only final step result"""
+    # Extract sensor_data and n_steps from request body
+    sensor_data = SensorData(**request_body.get('sensor_data', request_body))
+    n_steps = request_body.get('n_steps', 1)
+    print(f"n_steps: {n_steps}")
+    request = PredictRequest(
+        sensor_data=sensor_data, 
+        id_tools=id_tools,
+        n_steps=n_steps
+    )
+    
+    # Both endpoints now return the same format
     return await predict_rgb(request)
 
 @app.get("/tools")
