@@ -44,20 +44,20 @@ def test_predict_rgb():
     
     # Sample sensor data - sesuaikan dengan range yang masuk akal
     sample_data = {
-        "Temperature": 32.9,
-        "Humidity": 100.0,
-        "CH4": 34.97,
-        "NH3": 690.57,
-        "CO2": 3.94,
-        "H2S": 0.73,
-        "pH": 11.24,
+        "Temperature": 32.80,
+        "Humidity": 100.00,
+        "CH4": 43.74,
+        "NH3": 969.92,
+        "CO2": 5.10,
+        "H2S": 0.98,
+        "pH": 10.98,
         "n_steps": 30,
     }
     
     print(f"Input data: {json.dumps(sample_data, indent=2)}")
     
     try:
-        response = requests.post(f'{BASE_URL}/predict/1', json=sample_data)
+        response = requests.post(f'{BASE_URL}/predict/2', json=sample_data)
         print(f"Status Code: {response.status_code}")
         print(f"Response Body: {response.text}")
         
